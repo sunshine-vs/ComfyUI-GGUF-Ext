@@ -3,6 +3,7 @@ import torch
 import logging
 import inspect
 import collections
+import os
 
 import nodes
 import comfy.sd
@@ -31,6 +32,7 @@ def update_folder_names_and_paths(key, targets=[]):
 # Add a custom keys for files ending in .gguf
 update_folder_names_and_paths("unet_gguf", ["diffusion_models", "unet"])
 update_folder_names_and_paths("clip_gguf", ["text_encoders", "clip"])
+folder_paths.add_model_folder_path("clip_gguf", os.path.join(folder_paths.models_dir, "LLM"))
 
 class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     patch_on_device = False
@@ -201,11 +203,19 @@ class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
         base = nodes.CLIPLoader.INPUT_TYPES()
+        mmproj_names = [
+            name for name in folder_paths.get_filename_list("clip_gguf")
+            if "mmproj" in name.lower()
+        ]
         return {
             "required": {
                 "clip_name": (s.get_filename_list(),),
                 "type": base["required"]["type"],
-            }
+            },
+            "optional": {
+                "device": (["default", "cpu"], {"advanced": True}),
+                "mmproj_name": (["None"] + mmproj_names, {"default": "None"}),
+            },
         }
 
     RETURN_TYPES = ("CLIP",)
@@ -215,16 +225,19 @@ class CLIPLoaderGGUF:
 
     @classmethod
     def get_filename_list(s):
-        files = []
-        files += folder_paths.get_filename_list("clip")
-        files += folder_paths.get_filename_list("clip_gguf")
-        return sorted(files)
+        files = set(folder_paths.get_filename_list("text_encoders"))
+        files.update(folder_paths.get_filename_list("clip"))
+        files.update(
+            name for name in folder_paths.get_filename_list("clip_gguf")
+            if "mmproj" not in name.lower()
+        )
+        return sorted(name for name in files if "mmproj" not in name.lower())
 
-    def load_data(self, ckpt_paths):
+    def load_data(self, ckpt_paths, mmproj_path=None, auto_mmproj=True):
         clip_data = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
-                sd = gguf_clip_loader(p)
+                sd = gguf_clip_loader(p, mmproj_path=mmproj_path, auto_mmproj=auto_mmproj)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
@@ -232,23 +245,56 @@ class CLIPLoaderGGUF:
             clip_data.append(sd)
         return clip_data
 
-    def load_patcher(self, clip_paths, clip_type, clip_data):
+    def load_patcher(self, clip_paths, clip_type, clip_data, device="default"):
+        model_options = {
+            "custom_operations": GGMLOps,
+            "initial_device": comfy.model_management.text_encoder_offload_device(),
+        }
+        if device == "cpu":
+            model_options["load_device"] = model_options["offload_device"] = torch.device("cpu")
+
         clip = comfy.sd.load_text_encoder_state_dicts(
             clip_type = clip_type,
             state_dicts = clip_data,
-            model_options = {
-                "custom_operations": GGMLOps,
-                "initial_device": comfy.model_management.text_encoder_offload_device()
-            },
+            model_options = model_options,
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
         clip.patcher = GGUFModelPatcher.clone(clip.patcher)
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion"):
-        clip_path = folder_paths.get_full_path("clip", clip_name)
+    def load_clip(self, clip_name, type="stable_diffusion", device="default", mmproj_name="None"):
+        if clip_name.lower().endswith(".gguf"):
+            clip_path = folder_paths.get_full_path("clip_gguf", clip_name)
+            if clip_path is None:
+                clip_path = folder_paths.get_full_path("text_encoders", clip_name)
+            if clip_path is None:
+                raise FileNotFoundError(f"GGUF text encoder not found: {clip_name}")
+
+            mmproj_path = None
+            if mmproj_name != "None":
+                mmproj_path = folder_paths.get_full_path("clip_gguf", mmproj_name)
+                if mmproj_path is None or not os.path.isfile(mmproj_path):
+                    raise FileNotFoundError(f"mmproj GGUF file not found: {mmproj_name}")
+            clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
+            clip_data = self.load_data([clip_path], mmproj_path=mmproj_path, auto_mmproj=False)
+            return (self.load_patcher([clip_path], clip_type, clip_data, device=device),)
+
+        if mmproj_name != "None":
+            raise ValueError("mmproj can only be used with a GGUF text encoder")
+        clip_path = folder_paths.get_full_path("text_encoders", clip_name)
+        if clip_path is None:
+            clip_path = folder_paths.get_full_path_or_raise("clip", clip_name)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path])),)
+        model_options = {}
+        if device == "cpu":
+            model_options["load_device"] = model_options["offload_device"] = torch.device("cpu")
+        clip = comfy.sd.load_clip(
+            ckpt_paths=[clip_path],
+            embedding_directory=folder_paths.get_folder_paths("embeddings"),
+            clip_type=clip_type,
+            model_options=model_options,
+        )
+        return (clip,)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod

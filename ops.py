@@ -2,6 +2,7 @@
 import gguf
 import torch
 import logging
+import contextlib
 
 import comfy.ops
 import comfy.lora
@@ -241,6 +242,37 @@ class GGMLOps(comfy.ops.manual_cast):
 
         def forward_ggml_cast_weights(self, input):
             weight, bias = self.cast_bias_weight(input)
+            return torch.nn.functional.linear(input, weight, bias)
+
+    class MoEExperts(GGMLLayer):
+        def __init__(self, num_experts, in_features, out_features, bias=False, device=None, dtype=None):
+            torch.nn.Module.__init__(self)
+            self.num_experts = num_experts
+            self.in_features = in_features
+            self.out_features = out_features
+            self.weight = None
+            self.bias = None
+
+        def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            return self.ggml_load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+
+        @contextlib.contextmanager
+        def bank_resident(self, input):
+            yield self
+
+        def expert_linear(self, input, expert_idx):
+            tensor = self.weight
+            raw = tensor.data.as_subclass(torch.Tensor)[expert_idx].to(input.device, non_blocking=True)
+            if is_quantized(tensor):
+                shape = (self.out_features, self.in_features)
+                expert_weight = GGMLTensor(raw, tensor_type=tensor.tensor_type, tensor_shape=shape)
+                weight = dequantize_tensor(expert_weight, dtype=input.dtype)
+            else:
+                weight = raw.to(dtype=input.dtype)
+
+            bias = None
+            if self.bias is not None:
+                bias = comfy.ops.cast_to_input(self.bias[expert_idx], input, copy=False)
             return torch.nn.functional.linear(input, weight, bias)
 
     class Conv2d(GGMLLayer, comfy.ops.manual_cast.Conv2d):

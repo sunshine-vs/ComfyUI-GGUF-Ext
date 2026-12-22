@@ -44,6 +44,8 @@ Pre-quantized models:
 
 Initial support for quantizing T5 has also been added recently, these can be used using the various `*CLIPLoader (gguf)` nodes which can be used inplace of the regular ones. For the CLIP model, use whatever model you were using before for CLIP. The loader can handle both types of files - `gguf` and regular `safetensors`/`bin`.
 
+This extention replaces the `*CLIPLoader (gguf)` node while preserving its `CLIP` output. It scans `models/text_encoders`, `models/clip`, and `models/LLM` for GGUF encoders. Qwen3.5 dense and Qwen3.5 MoE GGUF encoders (including Qwen3.6-35B-A3B) use ComfyUI's native text encoder. Select the matching optional `mmproj` GGUF to enable image input; leave it set to `None` for text-only use. Safetensors and `.bin` encoders continue to use ComfyUI's regular loader.
+
 - [t5_v1.1-xxl GGUF](https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf)
 
 See the instructions in the [tools](https://github.com/city96/ComfyUI-GGUF/tree/main/tools) folder for how to create your own quants.

@@ -1,6 +1,7 @@
 # (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
 import warnings
 import logging
+import json
 import torch
 import gguf
 import re
@@ -10,7 +11,7 @@ from .ops import GGMLTensor
 from .dequant import is_quantized, dequantize_tensor
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
-TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}
+TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "qwen35moe", "gemma3"}
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
 def get_orig_shape(reader, tensor_name):
@@ -57,9 +58,9 @@ def get_gguf_metadata(reader):
             if len(field.types) == 1:  # Simple scalar fields only
                 if field.types[0] == gguf.GGUFValueType.STRING:
                     metadata[field_name] = str(field.parts[field.data[-1]], "utf-8")
-                elif field.types[0] == gguf.GGUFValueType.INT32:
+                elif field.types[0] in (gguf.GGUFValueType.INT32, gguf.GGUFValueType.INT64, gguf.GGUFValueType.UINT32, gguf.GGUFValueType.UINT64):
                     metadata[field_name] = int(field.parts[field.data[-1]])
-                elif field.types[0] == gguf.GGUFValueType.F32:
+                elif field.types[0] in (gguf.GGUFValueType.FLOAT32, gguf.GGUFValueType.FLOAT64):
                     metadata[field_name] = float(field.parts[field.data[-1]])
                 elif field.types[0] == gguf.GGUFValueType.BOOL:
                     metadata[field_name] = bool(field.parts[field.data[-1]])
@@ -219,6 +220,21 @@ CLIP_VISION_SD_MAP = {
     "ln2.": "norm2.",
 }
 
+QWEN35_VISION_SD_MAP = {
+    "mm.0.": "visual.merger.linear_fc1.",
+    "mm.2.": "visual.merger.linear_fc2.",
+    "v.post_ln.": "visual.merger.norm.",
+    "v.position_embd.": "visual.pos_embed.",
+    "v.patch_embd": "visual.patch_embed.proj",
+    "v.blk.": "visual.blocks.",
+    "ffn_up": "mlp.linear_fc1",
+    "ffn_down": "mlp.linear_fc2",
+    "attn_qkv.": "attn.qkv.",
+    "attn_out.": "attn.proj.",
+    "ln1.": "norm1.",
+    "ln2.": "norm2.",
+}
+
 def sd_map_replace(raw_sd, key_map):
     sd = {}
     for k,v in raw_sd.items():
@@ -268,48 +284,49 @@ def strip_quant_suffix(name):
         name = name[:match.start()]
     return name
 
-def gguf_mmproj_loader(path):
+def gguf_mmproj_loader(path, mmproj_path=None, architecture=None):
     # Reverse version of Qwen2VLVisionModel.modify_tensors
     logging.info("Attenpting to find mmproj file for text encoder...")
 
-    # get name to match w/o quant suffix
-    tenc_fname = os.path.basename(path)
-    tenc = os.path.splitext(tenc_fname)[0].lower()
-    tenc = strip_quant_suffix(tenc)
+    if mmproj_path is None:
+        # get name to match w/o quant suffix
+        tenc_fname = os.path.basename(path)
+        tenc = strip_quant_suffix(os.path.splitext(tenc_fname)[0].lower())
 
-    # try and find matching mmproj
-    target = []
-    root = os.path.dirname(path)
-    for fname in os.listdir(root):
-        name, ext = os.path.splitext(fname)
-        if ext.lower() != ".gguf":
-            continue
-        if "mmproj" not in name.lower():
-            continue
-        if tenc in name.lower():
-            target.append(fname)
+        # try and find matching mmproj
+        targets = []
+        root = os.path.dirname(path)
+        for fname in os.listdir(root):
+            name, ext = os.path.splitext(fname)
+            if ext.lower() == ".gguf" and "mmproj" in name.lower() and tenc in name.lower():
+                targets.append(os.path.join(root, fname))
 
-    if len(target) == 0:
-        logging.error(f"Error: Can't find mmproj file for '{tenc_fname}' (matching:'{tenc}')! Qwen-Image-Edit will be broken!")
-        return {}
-    if len(target) > 1:
-        logging.error(f"Ambiguous mmproj for text encoder '{tenc_fname}', will use first match.")
+        if len(targets) == 0:
+            logging.error(f"Error: Can't find mmproj file for '{tenc_fname}' (matching:'{tenc}')!")
+            return {}
+        if len(targets) > 1:
+            logging.error(f"Ambiguous mmproj for text encoder '{tenc_fname}', will use first match.")
+        mmproj_path = targets[0]
+    elif not os.path.isfile(mmproj_path):
+        raise FileNotFoundError(f"mmproj GGUF file does not exist: {mmproj_path}")
 
-    logging.info(f"Using mmproj '{target[0]}' for text encoder '{tenc_fname}'.")
-    target = os.path.join(root, target[0])
-    vsd, _ = gguf_sd_loader(target, is_text_model=True)
+    logging.info(f"Using mmproj '{os.path.basename(mmproj_path)}' for text encoder '{os.path.basename(path)}'.")
+    vsd, _ = gguf_sd_loader(mmproj_path, is_text_model=True)
 
-    # concat 4D to 5D
+    # concat temporal patch embeddings
     if "v.patch_embd.weight.1" in vsd:
         w1 = dequantize_tensor(vsd.pop("v.patch_embd.weight"), dtype=torch.float32)
         w2 = dequantize_tensor(vsd.pop("v.patch_embd.weight.1"), dtype=torch.float32)
         vsd["v.patch_embd.weight"] = torch.stack([w1, w2], dim=2)
 
     # run main replacement
-    vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
+    if architecture == "qwen35":
+        vsd = sd_map_replace(vsd, QWEN35_VISION_SD_MAP)
+    else:
+        vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
 
     # handle split Q/K/V
-    if "visual.blocks.0.attn_q.weight" in vsd:
+    if architecture != "qwen35" and "visual.blocks.0.attn_q.weight" in vsd:
         attns = {}
         # filter out attentions + group
         for k,v in vsd.items():
@@ -333,6 +350,129 @@ def gguf_mmproj_loader(path):
         del attns
 
     return vsd
+
+def qwen35moe_config(metadata, vocab_size, vision_enabled, layer_types):
+    head_dim = metadata["qwen35moe.attention.key_length"]
+    linear_head_dim = metadata["qwen35moe.ssm.state_size"]
+    value_heads = metadata["qwen35moe.ssm.inner_size"] // linear_head_dim
+    return {
+        "vocab_size": vocab_size,
+        "hidden_size": metadata["qwen35moe.embedding_length"],
+        "num_hidden_layers": metadata["qwen35moe.block_count"] - metadata.get("qwen35moe.nextn_predict_layers", 0),
+        "num_attention_heads": metadata["qwen35moe.attention.head_count"],
+        "num_key_value_heads": metadata["qwen35moe.attention.head_count_kv"],
+        "head_dim": head_dim,
+        "partial_rotary_factor": metadata["qwen35moe.rope.dimension_count"] / head_dim,
+        "linear_num_key_heads": metadata["qwen35moe.ssm.group_count"],
+        "linear_num_value_heads": value_heads,
+        "linear_key_head_dim": linear_head_dim,
+        "linear_value_head_dim": linear_head_dim,
+        "linear_v_head_order_tiled": True,
+        "conv_kernel_size": metadata["qwen35moe.ssm.conv_kernel"],
+        "max_position_embeddings": metadata["qwen35moe.context_length"],
+        "rms_norm_eps": metadata["qwen35moe.attention.layer_norm_rms_epsilon"],
+        "rms_norm_add": False,
+        "rope_theta": metadata["qwen35moe.rope.freq_base"],
+        "num_experts": metadata["qwen35moe.expert_count"],
+        "num_experts_per_tok": metadata["qwen35moe.expert_used_count"],
+        "moe_intermediate_size": metadata["qwen35moe.expert_feed_forward_length"],
+        "shared_expert_intermediate_size": metadata["qwen35moe.expert_shared_feed_forward_length"],
+        "layer_types": layer_types,
+        "lm_head": True,
+        "vision_enabled": vision_enabled,
+    }
+
+def qwen35_sd_map(raw_sd, moe=False, num_layers=None):
+    sd = {}
+    for key, value in raw_sd.items():
+        if ".nextn." in key or key.startswith("nextn."):
+            continue
+        if key.startswith("blk."):
+            parts = key.split(".", 2)
+            layer = parts[1]
+            if num_layers is not None and int(layer) >= num_layers:
+                continue
+            name = parts[2]
+            prefix = f"model.layers.{layer}." if moe else f"model.language_model.layers.{layer}."
+            if name.startswith("attn_qkv."):
+                name = "linear_attn.in_proj_qkv." + name[len("attn_qkv."):]
+            elif name.startswith("attn_gate."):
+                name = "linear_attn.in_proj_z." + name[len("attn_gate."):]
+            elif name.startswith("attn_alpha."):
+                name = "linear_attn.in_proj_a." + name[len("attn_alpha."):]
+            elif name.startswith("attn_beta."):
+                name = "linear_attn.in_proj_b." + name[len("attn_beta."):]
+            elif name.startswith("attn_output."):
+                name = "self_attn.o_proj." + name[len("attn_output."):]
+            elif name.startswith("attn_q."):
+                name = "self_attn.q_proj." + name[len("attn_q."):]
+            elif name.startswith("attn_k."):
+                name = "self_attn.k_proj." + name[len("attn_k."):]
+            elif name.startswith("attn_v."):
+                name = "self_attn.v_proj." + name[len("attn_v."):]
+            elif name.startswith("attn_q_norm."):
+                name = "self_attn.q_norm." + name[len("attn_q_norm."):]
+            elif name.startswith("attn_k_norm."):
+                name = "self_attn.k_norm." + name[len("attn_k_norm."):]
+            elif name.startswith("attn_norm."):
+                name = "input_layernorm." + name[len("attn_norm."):]
+            elif name.startswith("post_attention_norm."):
+                name = "post_attention_layernorm." + name[len("post_attention_norm."):]
+            elif name.startswith("ffn_gate_exps.") and moe:
+                name = "mlp.experts.gate_proj." + name[len("ffn_gate_exps."):]
+            elif name.startswith("ffn_up_exps.") and moe:
+                name = "mlp.experts.up_proj." + name[len("ffn_up_exps."):]
+            elif name.startswith("ffn_down_exps.") and moe:
+                name = "mlp.experts.down_proj." + name[len("ffn_down_exps."):]
+            elif name.startswith("ffn_gate_inp.") and moe:
+                name = "mlp.router." + name[len("ffn_gate_inp."):]
+            elif name.startswith("ffn_gate_shexp.") and moe:
+                name = "mlp.shared_experts.gate_proj." + name[len("ffn_gate_shexp."):]
+            elif name.startswith("ffn_up_shexp.") and moe:
+                name = "mlp.shared_experts.up_proj." + name[len("ffn_up_shexp."):]
+            elif name.startswith("ffn_down_shexp.") and moe:
+                name = "mlp.shared_experts.down_proj." + name[len("ffn_down_shexp."):]
+            elif name.startswith("ffn_gate_inp_shexp.") and moe:
+                name = "mlp.shared_expert_gate." + name[len("ffn_gate_inp_shexp."):]
+                shape = (1, value.shape[0])
+                value = GGMLTensor(value.data.view(*shape), tensor_type=value.tensor_type, tensor_shape=shape)
+            elif not moe and name.startswith("ffn_gate."):
+                name = "mlp.gate_proj." + name[len("ffn_gate."):]
+            elif not moe and name.startswith("ffn_up."):
+                name = "mlp.up_proj." + name[len("ffn_up."):]
+            elif not moe and name.startswith("ffn_down."):
+                name = "mlp.down_proj." + name[len("ffn_down."):]
+            elif name.startswith("ssm_alpha."):
+                name = "linear_attn.in_proj_a." + name[len("ssm_alpha."):]
+            elif name.startswith("ssm_beta."):
+                name = "linear_attn.in_proj_b." + name[len("ssm_beta."):]
+            elif name == "ssm_a":
+                name = "linear_attn.A_log"
+            elif name.startswith("ssm_dt."):
+                name = "linear_attn.dt_bias"
+            elif name.startswith("ssm_norm."):
+                name = "linear_attn.norm." + name[len("ssm_norm."):]
+            elif name.startswith("ssm_conv1d."):
+                name = "linear_attn.conv1d." + name[len("ssm_conv1d."):]
+                shape = (value.shape[0], 1, value.shape[-1])
+                value = GGMLTensor(value.data.view(*shape), tensor_type=value.tensor_type, tensor_shape=shape)
+            elif name.startswith("ssm_out."):
+                name = "linear_attn.out_proj." + name[len("ssm_out."):]
+            else:
+                raise ValueError(f"Unsupported Qwen3.5 GGUF tensor: {key}")
+            sd[prefix + name] = value
+        elif key == "token_embd.weight":
+            prefix = "model." if moe else "model.language_model."
+            sd[prefix + "embed_tokens.weight"] = value
+        elif key == "output_norm.weight":
+            prefix = "model." if moe else "model.language_model."
+            sd[prefix + "norm.weight"] = value
+        elif key == "output.weight":
+            prefix = "model." if moe else "model.language_model."
+            sd[prefix + "lm_head.weight"] = value
+        else:
+            sd[key] = value
+    return sd
 
 def gguf_tokenizer_loader(path, temb_shape):
     # convert gguf tokenizer to spiece
@@ -467,7 +607,7 @@ def gguf_gemma3_tokenizer_loader(path):
     del reader
     return torch.ByteTensor(list(spm.SerializeToString()))
 
-def gguf_clip_loader(path):
+def gguf_clip_loader(path, mmproj_path=None, auto_mmproj=True):
     sd, extra = gguf_sd_loader(path, is_text_model=True)
     arch = extra.get("arch_str", None)
     if arch in {"t5", "t5encoder"}:
@@ -479,6 +619,38 @@ def gguf_clip_loader(path):
             logging.warning(f"Dequantizing {temb_key} to prevent runtime OOM.")
             sd[temb_key] = dequantize_tensor(sd[temb_key], dtype=torch.float16)
         sd = sd_map_replace(sd, T5_SD_MAP)
+    elif arch == "qwen35moe":
+        metadata = extra["metadata"]
+        num_layers = metadata["qwen35moe.block_count"] - metadata.get("qwen35moe.nextn_predict_layers", 0)
+        sd = qwen35_sd_map(sd, moe=True, num_layers=num_layers)
+        mmproj_sd = {}
+        if mmproj_path is not None or auto_mmproj:
+            mmproj_sd = gguf_mmproj_loader(path, mmproj_path, architecture="qwen35")
+            sd.update(mmproj_sd)
+        layer_types = [
+            "full_attention" if f"model.layers.{layer}.self_attn.q_proj.weight" in sd else "linear_attention"
+            for layer in range(num_layers)
+        ]
+        config = qwen35moe_config(metadata, sd["model.embed_tokens.weight"].shape[0], bool(mmproj_sd), layer_types)
+        sd["qwen35moe_config"] = torch.tensor(list(json.dumps(config).encode("utf-8")), dtype=torch.uint8)
+    elif arch == "qwen35":
+        metadata = extra["metadata"]
+        num_layers = metadata["qwen35.block_count"] - metadata.get("qwen35.nextn_predict_layers", 0)
+        vocab_size = sd["token_embd.weight"].shape[0]
+        has_lm_head = "output.weight" in sd
+        sd = qwen35_sd_map(sd, num_layers=num_layers)
+        mmproj_sd = {}
+        if mmproj_path is not None or auto_mmproj:
+            mmproj_sd = gguf_mmproj_loader(path, mmproj_path, architecture="qwen35")
+            sd.update(mmproj_sd)
+        layer_types = [
+            "full_attention" if f"model.language_model.layers.{layer}.self_attn.q_proj.weight" in sd else "linear_attention"
+            for layer in range(num_layers)
+        ]
+        config = {"vocab_size": vocab_size, "num_hidden_layers": num_layers, "layer_types": layer_types,
+                  "lm_head": has_lm_head, "vision_enabled": bool(mmproj_sd), "linear_v_head_order_tiled": True,
+                  "rms_norm_add": False}
+        sd["qwen35_config"] = torch.tensor(list(json.dumps(config).encode("utf-8")), dtype=torch.uint8)
     elif arch in {"llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}:
         # TODO: pass model_options["vocab_size"] to loader somehow
         temb_key = "token_embd.weight"
@@ -498,9 +670,11 @@ def gguf_clip_loader(path):
             sd = sd_map_replace(sd, LLAMA_SD_MAP)
         if arch == "llama":
             sd = llama_permute(sd, 32, 8) # L3 / Mistral
-        if arch == "qwen2vl":
-            vsd = gguf_mmproj_loader(path)
+        if arch in {"qwen2vl", "qwen3vl"} and (mmproj_path is not None or auto_mmproj):
+            vsd = gguf_mmproj_loader(path, mmproj_path)
             sd.update(vsd)
+        elif mmproj_path is not None:
+            raise ValueError(f"mmproj is not supported for GGUF architecture {arch!r}")
     else:
         pass
     return sd
