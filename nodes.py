@@ -279,8 +279,6 @@ class CLIPLoaderGGUF:
             clip_data = self.load_data([clip_path], mmproj_path=mmproj_path, auto_mmproj=False)
             return (self.load_patcher([clip_path], clip_type, clip_data, device=device),)
 
-        if mmproj_name != "None":
-            raise ValueError("mmproj can only be used with a GGUF text encoder")
         clip_path = folder_paths.get_full_path("text_encoders", clip_name)
         if clip_path is None:
             clip_path = folder_paths.get_full_path_or_raise("clip", clip_name)

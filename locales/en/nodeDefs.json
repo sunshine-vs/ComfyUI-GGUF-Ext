@@ -1,0 +1,90 @@
+{
+  "AdvancedTextGenerator": {
+    "display_name": "Generate Text (Advanced)",
+    "description": "Generate text with supported ComfyUI text encoders. Supports GGUF, safetensors and other formats found by CLIPLoader (GGUF). Text generation requires a checkpoint with an LM head. Optionally connect an image; GGUF vision models also require their matching mmproj. GGUF thinking reserves up to half the token limit for reasoning so tokens remain for the final text.",
+    "inputs": {
+      "model_name": {
+        "name": "Text encoder",
+        "tooltip": "Select a text encoder from the same folders as CLIPLoader (GGUF)."
+      },
+      "type": {
+        "name": "CLIP type",
+        "tooltip": "Select the text encoder family, as in CLIPLoader (GGUF)."
+      },
+      "prompt": {
+        "name": "Prompt",
+        "tooltip": "User request. Leave the image and mmproj disconnected for text-only generation."
+      },
+      "thinking": {
+        "name": "Thinking mode",
+        "tooltip": "Enable model reasoning. The thinking output is empty when disabled."
+      },
+      "add_language_prompt": {
+        "name": "Add language instruction",
+        "tooltip": "Add an output-language requirement to the system prompt for reasoning and final text."
+      },
+      "output_language": {
+        "name": "Output language",
+        "tooltip": "Language requirement added when the language prompt switch is enabled."
+      },
+      "mtp": {
+        "name": "MTP",
+        "tooltip": "Auto uses MTP when present; numeric values set the speculative draft depth."
+      },
+      "max_size": {
+        "name": "Maximum image side",
+        "tooltip": "Maximum image side in pixels. Images are resized before vision inference."
+      },
+      "max_tokens": {
+        "name": "Maximum tokens",
+        "tooltip": "Maximum combined reasoning and answer tokens. GGUF thinking reserves up to half for reasoning."
+      },
+      "n_ctx": {
+        "name": "Context size",
+        "tooltip": "Context window size in tokens."
+      },
+      "n_gpu_layers": {
+        "name": "GPU layers",
+        "tooltip": "Set to 0 for CPU-only, or lower it if other models share VRAM."
+      },
+      "temperature": {
+        "name": "Temperature",
+        "tooltip": "Sampling temperature."
+      },
+      "seed": {
+        "name": "Seed",
+        "tooltip": "Generation seed."
+      },
+      "unload_model": {
+        "name": "Unload after inference",
+        "tooltip": "Unload ComfyUI-managed text encoders and clear cached memory after generation. llama.cpp models are always closed after use."
+      },
+      "mmproj_name": {
+        "name": "Vision mmproj",
+        "tooltip": "Required only when an image is connected. Select the matching mmproj."
+      },
+      "image": {
+        "name": "Image",
+        "tooltip": "Optional vision input. Requires a matching mmproj selection."
+      },
+      "system_prompt": {
+        "name": "System prompt",
+        "tooltip": "Optional system message sent before the user prompt."
+      },
+      "device": {
+        "name": "Device",
+        "tooltip": "Device placement for non-GGUF encoders."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "Text",
+        "tooltip": "Final response text."
+      },
+      "1": {
+        "name": "Thinking",
+        "tooltip": "Reasoning text streamed to the node during generation; empty when thinking mode is disabled."
+      }
+    }
+  }
+}

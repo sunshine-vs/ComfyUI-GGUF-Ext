@@ -4,6 +4,9 @@ try:
 except ImportError:
     pass
 else:
-    from .nodes import NODE_CLASS_MAPPINGS
+    from .nodes import NODE_CLASS_MAPPINGS as _NODE_CLASS_MAPPINGS
+    from .caption import NODE_CLASS_MAPPINGS as _CAPTION_NODE_CLASS_MAPPINGS
+
+    NODE_CLASS_MAPPINGS = {**_NODE_CLASS_MAPPINGS, **_CAPTION_NODE_CLASS_MAPPINGS}
     NODE_DISPLAY_NAME_MAPPINGS = {k:v.TITLE for k,v in NODE_CLASS_MAPPINGS.items()}
     __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS']

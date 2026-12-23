@@ -1,0 +1,90 @@
+{
+  "AdvancedTextGenerator": {
+    "display_name": "生成文本（高级）",
+    "description": "使用 ComfyUI 支持的文本编码器生成文本，支持 CLIPLoader (GGUF) 相同搜索路径中的 GGUF、safetensors 等格式。生成文本要求模型包含 LM head。可选连接图像；GGUF 视觉模型还需选择匹配的 mmproj。GGUF 思考模式最多将一半 Token 额度用于思考，为最终文本预留额度。",
+    "inputs": {
+      "model_name": {
+        "name": "文本编码器",
+        "tooltip": "从与 CLIPLoader (GGUF) 相同的模型目录中选择文本编码器。"
+      },
+      "type": {
+        "name": "CLIP 类型",
+        "tooltip": "按 CLIPLoader (GGUF) 的方式选择文本编码器类型。"
+      },
+      "prompt": {
+        "name": "提示词",
+        "tooltip": "用户请求。不连接图像和 mmproj 时进行纯文本推理。"
+      },
+      "thinking": {
+        "name": "思考模式",
+        "tooltip": "启用模型思考能力。关闭时思考输出为空。"
+      },
+      "add_language_prompt": {
+        "name": "自动添加语言要求",
+        "tooltip": "开启后将输出语言要求加入系统提示词，以同时约束思考内容与回答。"
+      },
+      "output_language": {
+        "name": "输出语言",
+        "tooltip": "仅在开启“自动添加语言要求”时生效。"
+      },
+      "mtp": {
+        "name": "MTP",
+        "tooltip": "自动模式在模型包含 MTP 权重时启用；数字选项用于设置推测解码深度。"
+      },
+      "max_size": {
+        "name": "图像最长边",
+        "tooltip": "图像缩放后的最长边像素值。"
+      },
+      "max_tokens": {
+        "name": "最大生成 Token",
+        "tooltip": "思考内容与最终回答共用的最大 Token 数。GGUF 思考模式最多预留一半用于思考。"
+      },
+      "n_ctx": {
+        "name": "上下文长度",
+        "tooltip": "上下文窗口的 Token 数。"
+      },
+      "n_gpu_layers": {
+        "name": "GPU 层数",
+        "tooltip": "设为 0 使用 CPU；显存被其他模型占用时可调低。"
+      },
+      "temperature": {
+        "name": "温度",
+        "tooltip": "采样温度。"
+      },
+      "seed": {
+        "name": "随机种子",
+        "tooltip": "生成随机种子。"
+      },
+      "unload_model": {
+        "name": "推理后卸载模型",
+        "tooltip": "推理结束后卸载 ComfyUI 管理的文本编码器并清理缓存；llama.cpp 模型每次推理后都会关闭。"
+      },
+      "mmproj_name": {
+        "name": "视觉 mmproj",
+        "tooltip": "仅在连接图像时需要。请选择与模型匹配的 mmproj。"
+      },
+      "image": {
+        "name": "图像",
+        "tooltip": "可选图像输入。使用时必须选择匹配的 mmproj。"
+      },
+      "system_prompt": {
+        "name": "系统提示词",
+        "tooltip": "可选系统消息，发送在用户提示词之前。"
+      },
+      "device": {
+        "name": "设备",
+        "tooltip": "非 GGUF 文本编码器的设备放置方式。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "文本",
+        "tooltip": "模型最终回答。"
+      },
+      "1": {
+        "name": "思考文字",
+        "tooltip": "模型思考内容会在生成时实时显示在节点中；关闭思考模式时为空。"
+      }
+    }
+  }
+}
