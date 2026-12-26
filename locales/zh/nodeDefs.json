@@ -1,7 +1,7 @@
 {
   "AdvancedTextGenerator": {
     "display_name": "生成文本（高级）",
-    "description": "使用 ComfyUI 支持的文本编码器生成文本，支持 CLIPLoader (GGUF) 相同搜索路径中的 GGUF、safetensors 等格式。生成文本要求模型包含 LM head。可选连接图像；GGUF 视觉模型还需选择匹配的 mmproj。GGUF 思考模式最多将一半 Token 额度用于思考，为最终文本预留额度。",
+    "description": "使用 ComfyUI 支持的文本编码器生成文本，支持 CLIPLoader (GGUF) 相同搜索路径中的 GGUF、safetensors 等格式。生成文本要求模型包含 LM head。可选连接图像；GGUF 视觉模型还需选择匹配的 mmproj。推理时实时预览会同时显示思考过程和最终文本，控制台进度条按已生成 Token 数更新。",
     "inputs": {
       "model_name": {
         "name": "文本编码器",
@@ -37,7 +37,7 @@
       },
       "max_tokens": {
         "name": "最大生成 Token",
-        "tooltip": "思考内容与最终回答共用的最大 Token 数。GGUF 思考模式最多预留一半用于思考。"
+        "tooltip": "思考内容与最终回答共用的最大 Token 数。GGUF 思考额度最多为生成上限和上下文长度的一半。"
       },
       "n_ctx": {
         "name": "上下文长度",

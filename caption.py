@@ -1,10 +1,12 @@
 import base64
 import gc
 import io
+import os
 from time import monotonic
 
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 import comfy.model_management
 from comfy.text_encoders.token_stream import stream_generated_tokens
@@ -27,6 +29,10 @@ except ImportError as e:
     LLAMA_CPP_IMPORT_ERROR = e
 else:
     LLAMA_CPP_IMPORT_ERROR = None
+
+    class LlamaWithSpecialTokens(Llama):
+        def detokenize(self, tokens, prev_tokens=None, special=False):
+            return super().detokenize(tokens, prev_tokens=prev_tokens, special=True)
 
 
 def _text_chat_handler(enable_thinking):
@@ -67,16 +73,21 @@ def _split_response(text, reasoning, thinking):
     return text.strip(), reasoning
 
 
-def _show_thinking(text, unique_id, last_text, last_update, force=False):
+def _live_output(text, reasoning, thinking):
+    text, reasoning = _split_response(text, reasoning, thinking)
+    return "\n\n".join(part for part in (reasoning, text) if part)
+
+
+def _show_live_output(text, reasoning, thinking, unique_id, last_text, last_update, force=False):
     server = getattr(PromptServer, "instance", None)
     if server is None or unique_id is None:
         return last_text, last_update
     now = monotonic()
-    _, thinking = _split_response(text, "", True)
-    if thinking and thinking != last_text and (force or now - last_update >= 0.1):
+    output = _live_output(text, reasoning, thinking)
+    if output and output != last_text and (force or now - last_update >= 0.1):
         client_id = server.client_id
-        server.send_progress_text(thinking, unique_id, client_id)
-        return thinking, now
+        server.send_progress_text(output, unique_id, client_id)
+        return output, now
     return last_text, last_update
 
 
@@ -90,11 +101,52 @@ def _llama_mtp_config(mode):
     )
 
 
-def _gguf_has_mtp(model_path):
+def _llama_load_params(n_gpu_layers, n_ctx):
+    # llama-server style offloading: all layers to GPU, MoE experts to CPU,
+    # and a [gpu, cpu] tensor split so non-expert weights stay on the GPU.
+    n_threads = os.cpu_count() or 8
+    params = {
+        "n_ctx": n_ctx,
+        "n_gpu_layers": n_gpu_layers,
+        "n_batch": 2048,
+        "n_ubatch": 512,
+        "n_threads": n_threads,
+        "n_threads_batch": n_threads,
+        "use_mmap": True,
+        "verbose": False,
+    }
+    if n_gpu_layers > 0:
+        params["n_cpu_moe"] = 999
+        params["tensor_split"] = [1.0, 0.0]
+    return params
+
+
+def _gguf_metadata(model_path):
     from gguf import GGUFReader
 
     reader = GGUFReader(model_path)
-    return any(".nextn." in tensor.name.lower() for tensor in reader.tensors)
+    has_mtp = any(".nextn." in tensor.name.lower() for tensor in reader.tensors)
+    chat_template = reader.fields.get("tokenizer.chat_template")
+    return has_mtp, chat_template.contents() if chat_template is not None else None
+
+
+def _qwen4_chat_handler(enable_thinking, chat_template):
+    class Qwen4ChatFormatter(Jinja2ChatFormatter):
+        def __init__(self):
+            super().__init__(
+                template=chat_template,
+                eos_token="<|im_end|>",
+                bos_token="<|im_start|>",
+            )
+
+        def __call__(self, **kwargs):
+            kwargs.update(
+                enable_thinking=enable_thinking,
+                reasoning_effort="high" if enable_thinking else "off",
+            )
+            return super().__call__(**kwargs)
+
+    return Qwen4ChatFormatter().to_chat_handler()
 
 
 def _clear_memory():
@@ -123,24 +175,24 @@ def _generate_native(clip, prompt, image, system_prompt, thinking, max_tokens,
         "mtp": {"off": False, "auto": True}.get(mtp, mtp),
     }
 
-    if thinking:
-        last_text = None
-        last_update = 0.0
+    last_text = None
+    last_update = 0.0
 
-        def update_preview(ids):
-            nonlocal last_text, last_update
-            generated = clip.decode(ids).rstrip("\ufffd")
-            last_text, last_update = _show_thinking(
-                generated, unique_id, last_text, last_update
-            )
+    def update_preview(ids):
+        nonlocal last_text, last_update
+        if monotonic() - last_update < 0.1:
+            return
+        generated = clip.decode(ids).rstrip("\ufffd")
+        last_text, last_update = _show_live_output(
+            generated, "", thinking, unique_id, last_text, last_update
+        )
 
-        with stream_generated_tokens(update_preview):
-            generated_ids = clip.generate(tokens, **sampling)
-        generated_text = clip.decode(generated_ids)
-        _show_thinking(generated_text, unique_id, last_text, last_update, force=True)
-    else:
+    with stream_generated_tokens(update_preview):
         generated_ids = clip.generate(tokens, **sampling)
-        generated_text = clip.decode(generated_ids)
+    generated_text = clip.decode(generated_ids)
+    _show_live_output(
+        generated_text, "", thinking, unique_id, last_text, last_update, force=True
+    )
 
     return _split_response(generated_text, "", thinking)
 
@@ -199,15 +251,15 @@ class AdvancedTextGenerator:
                     "tooltip": "Maximum image side in pixels. Images are resized before vision inference.",
                 }),
                 "max_tokens": ("INT", {
-                    "default": 256, "min": 1, "max": 4096, "step": 1,
-                    "tooltip": "Maximum combined reasoning and answer tokens. GGUF thinking reserves up to half for reasoning.",
+                    "default": 4096, "min": 1, "max": 8192, "step": 1,
+                    "tooltip": "Maximum combined reasoning and answer tokens. GGUF thinking is limited to half the output and context budgets.",
                 }),
                 "n_ctx": ("INT", {
-                    "default": 2048, "min": 1024, "max": 32768, "step": 128,
+                    "default": 8192, "min": 1024, "max": 32768, "step": 128,
                     "tooltip": "Context window size in tokens.",
                 }),
                 "n_gpu_layers": ("INT", {
-                    "default": 32,
+                    "default": 99,
                     "min": 0,
                     "max": 128,
                     "step": 1,
@@ -253,7 +305,7 @@ class AdvancedTextGenerator:
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("text", "thinking")
     OUTPUT_TOOLTIPS = (
-        "Final response text. GGUF thinking reserves up to half the token limit for reasoning.",
+        "Final response text. GGUF thinking is limited to half the output and context budgets.",
         "Reasoning text, streamed to the node during generation. Empty when thinking mode is disabled.",
     )
     FUNCTION = "generate_text"
@@ -320,7 +372,8 @@ class AdvancedTextGenerator:
             model_path = folder_paths.get_full_path("text_encoders", model_name)
         if model_path is None:
             raise FileNotFoundError(f"GGUF text encoder not found: {model_name}")
-        if mtp != "off" and not _gguf_has_mtp(model_path):
+        has_mtp, chat_template = _gguf_metadata(model_path)
+        if mtp != "off" and not has_mtp:
             if mtp == "auto":
                 speculative = None
             else:
@@ -332,10 +385,16 @@ class AdvancedTextGenerator:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
 
+        qwen4 = "qwen4" in model_name.lower()
         vision_handler = None
         if image is None:
             user_content = prompt
-            chat_handler = _text_chat_handler(thinking)
+            if qwen4:
+                if chat_template is None:
+                    raise ValueError(f"Qwen4 GGUF has no embedded chat template: {model_name}")
+                chat_handler = _qwen4_chat_handler(thinking, chat_template)
+            else:
+                chat_handler = _text_chat_handler(thinking)
         else:
             if not mmproj_name or mmproj_name == "None":
                 raise ValueError("An image input requires a matching mmproj selection.")
@@ -368,18 +427,19 @@ class AdvancedTextGenerator:
         messages.append({"role": "user", "content": user_content})
         model = None
         try:
-            model = Llama(
+            load_started = monotonic()
+            print(f"[Generate Text (Advanced)] Loading {model_name}...", flush=True)
+            llama_class = LlamaWithSpecialTokens if qwen4 and thinking else Llama
+            model = llama_class(
                 model_path=model_path,
                 chat_handler=chat_handler,
                 mmproj_path=mmproj_path if image is not None and vision_handler is None else None,
-                n_gpu_layers=n_gpu_layers,
-                n_ctx=n_ctx,
-                n_batch=256,
-                n_threads=8,
-                n_threads_batch=12,
-                use_mmap=True,
                 speculative=speculative,
-                verbose=False,
+                **_llama_load_params(n_gpu_layers, n_ctx),
+            )
+            print(
+                f"[Generate Text (Advanced)] Model loaded in {monotonic() - load_started:.1f}s.",
+                flush=True,
             )
             sampling = {
                 "messages": messages,
@@ -391,56 +451,79 @@ class AdvancedTextGenerator:
                 "min_p": 0.05,
                 "repeat_penalty": 1.05,
             }
+            server = getattr(PromptServer, "instance", None)
+            client_id = server.client_id if server is not None and unique_id is not None else None
+            generated = []
+            streamed_reasoning = []
+            finish_reason = None
+            generated_tokens = 0
+            last_preview = None
+            last_preview_update = 0.0
+            progress = comfy.utils.ProgressBar(max_tokens, node_id=unique_id)
+            stream_options = {}
             if thinking:
-                server = getattr(PromptServer, "instance", None)
-                client_id = server.client_id if server is not None and unique_id is not None else None
-                generated = []
-                streamed_reasoning = []
-                last_update = 0.0
-                last_sent_thinking = None
                 stream_options = {
                     "reasoning_start_in_prompt": True,
-                    "reasoning_budget": max_tokens // 2,
+                    "reasoning_budget": min(max_tokens // 2, n_ctx // 2),
                 }
+
+            with tqdm(total=max_tokens, desc="Generating tokens", unit="token") as console:
                 for chunk in model.create_chat_completion(
                     **sampling, stream=True, **stream_options
                 ):
-                    delta = chunk["choices"][0]["delta"]
+                    choice = chunk["choices"][0]
+                    delta = choice["delta"]
                     content = delta.get("content")
                     reasoning = delta.get("reasoning_content")
+                    if content is not None and not isinstance(content, str):
+                        raise TypeError("GGUF model returned non-text content.")
+                    if reasoning is not None and not isinstance(reasoning, str):
+                        raise TypeError("GGUF model returned non-text reasoning.")
                     if content:
                         generated.append(content)
                     if reasoning:
                         streamed_reasoning.append(reasoning)
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+                    elif "role" not in delta:
+                        generated_tokens += 1
+                        progress.update(1)
+                        console.update(1)
 
                     now = monotonic()
-                    if server is not None and unique_id is not None and now - last_update >= 0.1:
-                        _, partial_thinking = _split_response(
-                            "".join(generated), "".join(streamed_reasoning), True
+                    if (
+                        server is not None
+                        and unique_id is not None
+                        and now - last_preview_update >= 0.1
+                    ):
+                        preview = _live_output(
+                            "".join(generated), "".join(streamed_reasoning), thinking
                         )
-                        if partial_thinking and partial_thinking != last_sent_thinking:
-                            server.send_progress_text(partial_thinking, unique_id, client_id)
-                            last_update = now
-                            last_sent_thinking = partial_thinking
+                        if preview and preview != last_preview:
+                            server.send_progress_text(preview, unique_id, client_id)
+                            last_preview = preview
+                            last_preview_update = now
 
-                text, reasoning = _split_response(
-                    "".join(generated), "".join(streamed_reasoning), True
+            text, reasoning = _split_response(
+                "".join(generated), "".join(streamed_reasoning), thinking
+            )
+            if server is not None and unique_id is not None:
+                preview = _live_output(
+                    "".join(generated), "".join(streamed_reasoning), thinking
                 )
-                if (
-                    server is not None
-                    and unique_id is not None
-                    and reasoning
-                    and reasoning != last_sent_thinking
-                ):
-                    server.send_progress_text(reasoning, unique_id, client_id)
-            else:
-                result = model.create_chat_completion(**sampling)
-                response = result["choices"][0]["message"]
-                text = response.get("content") or ""
-                reasoning = response.get("reasoning_content") or ""
-                if not isinstance(text, str) or not isinstance(reasoning, str):
-                    raise TypeError("GGUF model returned a non-text response.")
-                text, reasoning = _split_response(text, reasoning, False)
+                if preview and preview != last_preview:
+                    server.send_progress_text(preview, unique_id, client_id)
+            if thinking and not text:
+                if finish_reason == "length":
+                    raise RuntimeError(
+                        f"{model_name} used all {max_tokens} generation tokens "
+                        "before producing a final answer. Reduce reasoning effort "
+                        "or increase max_tokens."
+                    )
+                raise RuntimeError(
+                    f"{model_name} ended thinking without producing a final answer "
+                    f"(finish reason: {finish_reason or 'unknown'})."
+                )
             return (text.strip(), reasoning)
         finally:
             if model is not None:

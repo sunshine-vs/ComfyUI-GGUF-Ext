@@ -1,7 +1,7 @@
 {
   "AdvancedTextGenerator": {
     "display_name": "Generate Text (Advanced)",
-    "description": "Generate text with supported ComfyUI text encoders. Supports GGUF, safetensors and other formats found by CLIPLoader (GGUF). Text generation requires a checkpoint with an LM head. Optionally connect an image; GGUF vision models also require their matching mmproj. GGUF thinking reserves up to half the token limit for reasoning so tokens remain for the final text.",
+    "description": "Generate text with supported ComfyUI text encoders. Supports GGUF, safetensors and other formats found by CLIPLoader (GGUF). Text generation requires a checkpoint with an LM head. Optionally connect an image; GGUF vision models also require their matching mmproj. The live preview shows reasoning and final text as they are generated. The console progress bar tracks generated tokens against the configured limit.",
     "inputs": {
       "model_name": {
         "name": "Text encoder",
@@ -37,7 +37,7 @@
       },
       "max_tokens": {
         "name": "Maximum tokens",
-        "tooltip": "Maximum combined reasoning and answer tokens. GGUF thinking reserves up to half for reasoning."
+        "tooltip": "Maximum combined reasoning and answer tokens. GGUF thinking is limited to half the output and context budgets."
       },
       "n_ctx": {
         "name": "Context size",
